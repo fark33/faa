@@ -26,7 +26,7 @@ from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 # ───────────────────────── تنظیمات ─────────────────────────
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT-YOUR-TOKEN-HERE")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "5240952139:AAFpoJUhDY00lPJCqn95T-7VShNxbm2leKw")
 DB_PATH = os.environ.get("DB_PATH", "group_manager.db")
 
 MAX_WARNS = 3                # تعداد اخطار تا بن خودکار
