@@ -20,7 +20,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from telegram import ChatPermissions, Message, MessageEntity, Update
+from telegram import ChatPermissions, LinkPreviewOptions, Message, MessageEntity, Update
 from telegram.constants import ChatMemberStatus
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
@@ -274,7 +274,7 @@ class Cmd:
 
     async def reply_msg(self, text):
         try:
-            return await self.msg.reply_html(text, disable_web_page_preview=True)
+            return await self.msg.reply_html(text, link_preview_options=LinkPreviewOptions(is_disabled=True))
         except TelegramError as e:
             log.warning("reply failed: %s", e)
             return None
