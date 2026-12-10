@@ -28,7 +28,7 @@ from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 # ───────────────────────── تنظیمات ─────────────────────────
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "6975247999:AAGr3QKIfax0Tp0GxW38c9mlO1bWKE-cOQU")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT-YOUR-TOKEN-HERE")
 DB_PATH = os.environ.get("DB_PATH", "group_manager.db")
 
 MAX_WARNS = 3                # تعداد اخطار تا بن خودکار
@@ -362,6 +362,26 @@ async def cmd_unban(c: Cmd):
     target, _ = await need_target(c, "طرز استفاده:\n<code>رهایی 123456789</code>\n<code>رهایی @username</code>\nیا ریپلای روی پیام کاربر")
     if not target:
         return
+    if not target.is_channel:
+        # اول وضعیت واقعی کاربر را از تلگرام بپرسیم؛ فقط کسی که واقعاً مسدود است آزاد می‌شود
+        in_db = db.execute("SELECT 1 FROM bans WHERE chat_id=? AND user_id=?", (c.chat_id, target.user_id)).fetchone()
+        try:
+            status = (await c.context.bot.get_chat_member(c.chat_id, target.user_id)).status
+        except TelegramError:
+            status = None
+        who = mention(target.user_id, target.name)
+        if status is not None and status != ChatMemberStatus.BANNED:
+            db_exec("DELETE FROM bans WHERE chat_id=? AND user_id=?", (c.chat_id, target.user_id))
+            note = {
+                ChatMemberStatus.MEMBER: "هم‌اکنون عضو گروه است",
+                ChatMemberStatus.ADMINISTRATOR: "ادمین گروه است",
+                ChatMemberStatus.OWNER: "سازنده‌ی گروه است",
+                ChatMemberStatus.RESTRICTED: "مسدود نیست؛ در سکوت/محدودیت است (برای برداشتن: <code>رفع سکوت</code>)",
+                ChatMemberStatus.LEFT: "گروه را ترک کرده و مسدود نیست",
+            }.get(status, "مسدود نیست")
+            return await c.reply(f"ℹ️ {who} در لیست مسدودها نیست؛ {note}.")
+        if status is None and not in_db:
+            return await c.reply(f"ℹ️ {who} در لیست مسدودها نیست.")
     try:
         if target.is_channel:
             await c.context.bot.unban_chat_sender_chat(c.chat_id, target.user_id)
@@ -737,12 +757,14 @@ def panel_items():
 
 def panel_markup(chat_id, back=False):
     s = get_settings(chat_id)
-    rows = []
+    btns = []
     for label, key in panel_items():
         cur = bool(s.get(key))
-        data = f"tg:{key}:{0 if cur else 1}"      # مقدار جدید داخل دکمه است؛ پنل کهنه هم خراب نمی‌شود
-        rows.append([InlineKeyboardButton(label, callback_data=data),
-                     InlineKeyboardButton("✓" if cur else "✗", callback_data=data)])
+        # یک دکمه برای هر مورد: «قفل لینک : ✓»؛ با کلیک به «قفل لینک : ✗» تبدیل می‌شود
+        # مقدار جدید داخل دکمه است؛ پنل کهنه هم خراب نمی‌شود
+        btns.append(InlineKeyboardButton(f"{label} : {'✓' if cur else '✗'}",
+                                         callback_data=f"tg:{key}:{0 if cur else 1}"))
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]          # هر ردیف دو دکمه
     if back:
         rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="mn:main")])
     else:
@@ -752,7 +774,7 @@ def panel_markup(chat_id, back=False):
 
 def panel_text(chat_id=0):
     return ("⚙️ <b>تنظیمات گروه</b>\n"
-            "روی هر ردیف بزنید تا فعال/غیرفعال شود.\n"
+            "روی هر دکمه بزنید تا فعال/غیرفعال شود.\n"
             "✓ = فعال    ✗ = غیرفعال\n"
             f"🛡 تشخیص عکس مستهجن: {'✓' if ap.IMAGE_ENABLED else '✗'}   ⚠️ حداکثر اخطار: {fa(warn_limit(chat_id)) if chat_id else fa(MAX_WARNS)}")
 
@@ -888,6 +910,18 @@ async def cmd_antiflood(c: Cmd):
     set_setting(c.chat_id, "antiflood", v)
     await c.reply(f"🛡 ضد اسپم {'✓ فعال' if v else '✗ غیرفعال'} شد.")
     await refresh_panel(c.context.bot, c.chat_id)
+
+
+def fa_date(ts):
+    n = datetime.fromtimestamp(ts, TEHRAN)
+    jy, jm, jd = gregorian_to_jalali(n.year, n.month, n.day)
+    return f"{fa(jd)} {J_MONTHS[jm - 1]} {fa(jy)}"
+
+
+def user_stats(chat_id, user_id):
+    row = db.execute("SELECT msgs, joined, exact FROM user_stats WHERE chat_id=? AND user_id=?",
+                     (chat_id, user_id)).fetchone()
+    return row or (0, None, 0)
 
 
 async def cmd_id(c: Cmd):
@@ -2208,24 +2242,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 log.info("flood mute failed: %s", e)
             return
 
-    # ضد پورن: اول متن (سریع)، بعد عکس/ویدیو با هوش مصنوعی
-    if s["antiporn"]:
-        if ap.text_is_porn(msg.text or msg.caption or ""):
-            return await punish_porn(context, msg, media=False)
-        if await ap.media_is_porn(context.bot, msg):
-            return await punish_porn(context, msg, media=True)
-
-    # فیلتر کلمات مدیران: حذف + اخطار (۳ اخطار = بن)
     raw = msg.text or msg.caption or ""
-    if raw:
-        words = [w for (w,) in db.execute("SELECT word FROM filters WHERE chat_id=?", (msg.chat.id,))]
-        if ap.find_filtered(raw, words):
-            return await punish(context, msg, "استفاده از کلمه‌ی فیلترشده")
-
     content = norm(raw).lower()
-    reason = None
 
-    ents = (msg.entities or []) + (msg.caption_entities or [])
+    # ۱) قفل‌ها اول از همه (فوری و بدون دانلود)
+    ents = tuple(msg.entities or ()) + tuple(msg.caption_entities or ())   # tuple + list خطا می‌دهد
     et = {e.type for e in ents}
     checks = [
         ("lock_link", MessageEntity.URL in et or bool(LINK_RE.search(content))),
@@ -2242,16 +2263,25 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("lock_video", bool(msg.video or msg.video_note)),
         ("lock_location", bool(msg.location or msg.venue)),
     ]
-    for key, hit in checks:
-        if hit and s.get(key):
-            reason = key
-            break
-
-    if reason:
+    if any(hit and s.get(key) for key, hit in checks):
         try:
             await msg.delete()
         except TelegramError as e:
             log.info("delete failed: %s", e)
+        return
+
+    # ۲) فیلتر کلمات مدیران: حذف + اخطار
+    if raw:
+        words = [w for (w,) in db.execute("SELECT word FROM filters WHERE chat_id=?", (msg.chat.id,))]
+        if ap.find_filtered(raw, words):
+            return await punish(context, msg, "استفاده از کلمه‌ی فیلترشده")
+
+    # ۳) ضد پورن: اول متن (سریع)، آخر از همه عکس/ویدیو با هوش مصنوعی (کند)
+    if s["antiporn"]:
+        if ap.text_is_porn(raw):
+            return await punish_porn(context, msg, media=False)
+        if await ap.media_is_porn(context.bot, msg):
+            return await punish_porn(context, msg, media=True)
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2301,7 +2331,7 @@ def main():
     async def post_init(application):
         application.bot_data["autolock_task"] = asyncio.create_task(autolock_loop(application.bot))
 
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).concurrent_updates(True).build()
     groups = filters.ChatType.GROUPS
     app.add_handler(MessageHandler(filters.ALL, track_users), group=-1)
     app.add_handler(MessageHandler(groups & filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_members), group=0)
