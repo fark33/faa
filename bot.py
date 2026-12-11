@@ -1834,8 +1834,10 @@ def should_lock(s, now=None):
 def perms_from_saved(saved):
     ok = set(inspect.signature(ChatPermissions.__init__).parameters) - {"self", "api_kwargs"}
     kwargs = {k: v for k, v in (saved or {}).items() if k in ok and isinstance(v, bool)}
+    if not kwargs.get("can_send_messages"):      # ذخیره‌ی ناقص/قفل‌شده: گروه نباید برای همیشه بسته بماند
+        return ChatPermissions.all_permissions()
     try:
-        return ChatPermissions(**kwargs) if kwargs else ChatPermissions.all_permissions()
+        return ChatPermissions(**kwargs)
     except TypeError:
         return ChatPermissions.all_permissions()
 
@@ -1890,6 +1892,18 @@ async def autolock_reconcile(bot, chat_id, quiet=False):
     except TelegramError:
         pass
     return None
+
+
+async def cmd_open_group(c: Cmd):
+    """رفع قفل گروه: دسترسی ارسال پیام را برای همه‌ی اعضا برمی‌گرداند و قفل خودکار را از حالت فعال خارج می‌کند"""
+    try:
+        saved = get_settings(c.chat_id).get("autolock_saved")
+        await c.context.bot.set_chat_permissions(c.chat_id, perms_from_saved(saved))
+    except TelegramError as e:
+        return await c.reply(f"❌ خطا: {html.escape(e.message)}\n(ربات باید دسترسی «محدود کردن کاربران» داشته باشد)")
+    set_setting(c.chat_id, "autolock_active", False)
+    set_setting(c.chat_id, "autolock_saved", None)
+    await c.reply("🔓 دسترسی ارسال پیام برای اعضای گروه باز شد.")
 
 
 async def autolock_notify(bot, chat_id):
@@ -2359,6 +2373,7 @@ COMMANDS = [
     (["حذف پین", "حذف سنجاق", "برداشتن سنجاق", "unpin"], cmd_unpin, True),
     (["حذف همه پین ها", "حذف همه پینها", "حذف همه سنجاق ها", "حذف همه سنجاقها"], cmd_unpin_all, True),
     (["قفل"], cmd_lock, True),
+    (["باز کردن گروه", "بازکردن گروه", "رفع قفل گروه", "آزاد کردن گروه"], cmd_open_group, True, True),
     (["باز کردن", "بازکردن"], cmd_unlock, True),
     (["فیلتر"], cmd_filter, True),
     (["حذف فیلتر"], cmd_unfilter, True),
