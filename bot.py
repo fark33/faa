@@ -29,7 +29,7 @@ from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, 
                           filters)
 
 # ───────────────────────── تنظیمات ─────────────────────────
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "6975247999:AAGr3QKIfax0Tp0GxW38c9mlO1bWKE-cOQU")
 DB_PATH = os.environ.get("DB_PATH", "group_manager.db")
 
 MAX_WARNS = 3                # تعداد اخطار تا بن خودکار
