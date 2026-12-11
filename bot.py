@@ -29,7 +29,7 @@ from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, 
                           filters)
 
 # ───────────────────────── تنظیمات ─────────────────────────
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "6975247999:AAGr3QKIfax0Tp0GxW38c9mlO1bWKE-cOQU")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 DB_PATH = os.environ.get("DB_PATH", "group_manager.db")
 
 MAX_WARNS = 3                # تعداد اخطار تا بن خودکار
@@ -54,6 +54,16 @@ DEFAULT_SETTINGS = {
     "lock_hyperlink": False,
     "lock_sticker": False,
     "lock_bots": False,
+    "lock_file": False,
+    "lock_botadder": False,
+    "lock_tabchi": False,
+    "lock_public_cmds": True,
+    "installed": False,
+    "limit_enabled": False,
+    "limit_count": 10,            # حداکثر پیام ...
+    "limit_window": 60,           # ... در این چند ثانیه
+    "limit_mode": "delete",       # delete | tmute | kick
+    "limit_tmute_min": 10,
     "welcome": True,
     "welcome_text": "سلام {name} 🌹\nبه گروه {group} خوش اومدی!",
     "antiflood": True,
@@ -87,10 +97,21 @@ LOCK_NAMES = {
     "یوزرنیم": "lock_username",
     "هایپر لینک": "lock_hyperlink",
     "استیکر": "lock_sticker",
-    "ربات": "lock_bots",
+    "فایل": "lock_file",
+    "سرویس تلگرام": "clean_service",
+    "ورود ربات": "lock_bots",
+    "اد کننده ربات": "lock_botadder",
+    "تبچی": "lock_tabchi",
+    "دستورات عمومی": "lock_public_cmds",
 }
 # نام‌های دیگری که مدیرها ممکن است بنویسند
 LOCK_ALIASES = {
+    "سند": "فایل", "داکیومنت": "فایل", "فایل ها": "فایل",
+    "سرویس": "سرویس تلگرام", "پیام سرویس": "سرویس تلگرام", "سرویس تلگرام": "سرویس تلگرام",
+    "ربات": "ورود ربات", "ربات ها": "ورود ربات", "ورود ربات ها": "ورود ربات",
+    "اضافه کننده ربات": "اد کننده ربات", "ادکننده ربات": "اد کننده ربات", "اد ربات": "اد کننده ربات",
+    "تبلیغ": "تبچی", "تبلیغات": "تبچی", "تبچی ها": "تبچی",
+    "دستور عمومی": "دستورات عمومی", "دستورات همگانی": "دستورات عمومی",
     "هایپرلینک": "هایپر لینک", "هایپر": "هایپر لینک", "لینک مخفی": "هایپر لینک",
     "دستور": "دستورات", "کامند": "دستورات",
     "موزیک": "آهنگ", "موسیقی": "آهنگ", "صوت": "آهنگ",
@@ -925,6 +946,57 @@ def _in_group(cm):
             or (cm.status == ChatMemberStatus.RESTRICTED and getattr(cm, "is_member", False)))
 
 
+INSTALL_DEFAULTS = {"lock_link": True, "lock_file": True, "clean_service": True, "lock_bots": True,
+                    "lock_botadder": True, "lock_tabchi": True, "lock_public_cmds": True, "welcome": True}
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """وقتی خود ربات در گروه ادمین شد: فعال‌سازی قفل‌های پیش‌فرض (فقط بار اول) و پیام نصب"""
+    cm = update.my_chat_member
+    if not cm or cm.chat.type not in ("group", "supergroup"):
+        return
+    new, old = cm.new_chat_member.status, cm.old_chat_member.status
+    if new != ChatMemberStatus.ADMINISTRATOR or old == ChatMemberStatus.ADMINISTRATOR:
+        return
+    chat_id = cm.chat.id
+    s = get_settings(chat_id)
+    if not s.get("installed"):
+        for k, v in INSTALL_DEFAULTS.items():
+            set_setting(chat_id, k, v)
+        set_setting(chat_id, "installed", True)
+        s = get_settings(chat_id)
+    owner, admins = None, []
+    try:
+        for a in await context.bot.get_chat_administrators(chat_id):
+            if a.user.is_bot:
+                continue
+            if a.status == ChatMemberStatus.OWNER:
+                owner = a.user.id
+            else:
+                admins.append(a.user.id)
+    except TelegramError as e:
+        log.info("get admins failed: %s", e)
+    ico = lambda k: "✅" if s.get(k) else "❌"
+    st = lambda k: "فعال" if s.get(k) else "غیرفعال"
+    rows = [("قفل لینک", "lock_link"), ("قفل فایل", "lock_file"), ("قفل سرویس تلگرام", "clean_service"),
+            ("قفل ورود ربات", "lock_bots"), ("قفل اد کننده ربات", "lock_botadder"), ("قفل تبچی", "lock_tabchi"),
+            ("قفل دستورات عمومی", "lock_public_cmds"), ("خوش‌آمدگویی", "welcome")]
+    text = ["🔰 <b>ربات با موفقیت در گروه نصب شد</b>", ""]
+    text.append(f"👤 مالک گروه : <code>{owner}</code>" if owner else "👤 مالک گروه : نامشخص")
+    if admins:
+        shown = admins[:15]
+        extra = f" و {fa(len(admins) - 15)} نفر دیگر" if len(admins) > 15 else ""
+        text.append("👮 ادمین‌ها : " + "، ".join(f"<code>{a}</code>" for a in shown) + extra)
+    text += ["", "🛠 بطور پیشفرض قفل های زیر در گروه شما فعال شد :", ""]
+    text += [f"{ico(k)} {n} {st(k)}" for n, k in rows]
+    text += ["", "📚 برای مشاهده راهنما از دستور <code>راهنما</code> استفاده نمایید",
+             "⚙️ برای دریافت پنل تنظیمات دستور <code>پنل</code> را ارسال نمایید."]
+    try:
+        await context.bot.send_message(chat_id, "\n".join(text), parse_mode="HTML")
+    except TelegramError as e:
+        log.info("install message failed: %s", e)
+
+
 async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """هر بار کسی عضو گروه شد (با لینک، افزوده شدن، ...) تاریخ دقیقش ثبت می‌شود"""
     cm = update.chat_member
@@ -1135,7 +1207,30 @@ async def cmd_del_title(c: Cmd):
 
 # ───────────────────────── ضد پورن ─────────────────────────
 WARN_MODES = {"kick": "حالت اخراج", "mute": "حالت سکوت دائم", "tmute": "حالت سکوت موقت"}
+LIMIT_MODES = {"delete": "حذف پیام‌های اضافه", "tmute": "سکوت موقت", "kick": "اخراج"}
+LIMIT_WINDOWS = [10, 30, 60, 300, 600, 1800, 3600]   # ثانیه
+
+
+def fmt_seconds(sec):
+    sec = int(sec)
+    return f"{sec} ثانیه" if sec < 60 else fmt_minutes(sec // 60)
+
+
 TMUTE_PRESETS = [10, 30, 60, 180, 360, 720, 1440]   # دقیقه
+
+
+TG_LINK_RE = re.compile(r"(?:https?://)?(?:t|telegram)\.me/|telegram\.dog/|tg://|t\.me\b", re.I)
+
+
+def is_tabchi(msg, ents, content):
+    """تبلیغ کانال/گروه: لینک تلگرامی (متن یا هایپرلینک) یا فوروارد از کانال"""
+    if TG_LINK_RE.search(content):
+        return True
+    for e in ents:
+        if e.type == MessageEntity.TEXT_LINK and e.url and TG_LINK_RE.search(e.url):
+            return True
+    fo = getattr(msg, "forward_origin", None)
+    return bool(fo and getattr(fo, "type", "") in ("channel", "chat"))
 
 
 def warn_limit(chat_id):
@@ -1180,6 +1275,30 @@ def add_warn(chat_id, user_id):
     count = (row[0] if row else 0) + 1
     db_exec("INSERT OR REPLACE INTO warns VALUES(?,?,?)", (chat_id, user_id, count))
     return count
+
+
+async def warn_user(context, chat_id, user_id, name, why):
+    """اخطار به کاربر (بدون حذف پیام) + مجازات در صورت رسیدن به حد + اطلاع‌رسانی موقت"""
+    count = add_warn(chat_id, user_id)
+    limit = warn_limit(chat_id)
+    who = mention(user_id, name)
+    if count >= limit:
+        ok, phrase = await apply_warn_penalty(context, chat_id, user_id)
+        text = f"🚫 {who} به دلیل {why} {phrase}." if ok else f"⚠️ {who} به حد اخطار رسید ({why}) اما اجرای مجازات ممکن نشد."
+    else:
+        text = f"⚠️ {who} اخطار ({fa(count)}/{fa(limit)}): {why}"
+    try:
+        n = await context.bot.send_message(chat_id, text, parse_mode="HTML")
+        asyncio.get_event_loop().call_later(30, lambda: asyncio.ensure_future(_safe_delete(n)))
+    except TelegramError:
+        pass
+
+
+async def _safe_delete(m):
+    try:
+        await m.delete()
+    except TelegramError:
+        pass
 
 
 async def punish(context, msg, why: str, icon: str = "🚫"):
@@ -1516,6 +1635,14 @@ async def cmd_joke(c: Cmd):
     await c.reply(f"😂 <b>جوک</b>\n\n{html.escape(JOKES[i])}")
 
 
+ROBOT_REPLIES = ["جونم🥰", "من فعالم ⚡️", "باز چی شد.😐", "در خدمتم رفیق!😘", "جانم؟ 😍", "بله بفرمایید 🤖",
+                 "من اینجام، امر کن 😎", "هوم؟ صدام کردی؟ 👀", "همیشه آماده‌ام 💪"]
+
+
+async def cmd_robot(c: Cmd):
+    await c.msg.reply_text(random.choice(ROBOT_REPLIES))
+
+
 async def cmd_dice(c: Cmd):
     try:
         dice_msg = await c.msg.reply_dice(emoji="🎲")
@@ -1656,7 +1783,7 @@ def page_adv(chat_id=0):
             InlineKeyboardMarkup([
                 [btn("💬 خوش آمد", "mn:wl"), btn("🔒 قفل خودکار", "mn:al")],
                 [btn("⚠️ تنظیم اخطار", "mn:wr"), btn("📮 عضویت اجباری", "mn:fj")],
-                [btn("🧹 پاکسازی خودکار", "mn:cl")],
+                [btn("🧹 پاکسازی خودکار", "mn:cl"), btn("🚦 قفل لیمیت", "mn:lm")],
                 [btn("🔙 بازگشت", "mn:main")]]))
 
 
@@ -1878,6 +2005,29 @@ def page_warn(chat_id):
     return text, InlineKeyboardMarkup(rows)
 
 
+# ── قفل لیمیت ──
+def page_limit(chat_id):
+    s = get_settings(chat_id)
+    on = bool(s["limit_enabled"])
+    cnt, win, mode = int(s["limit_count"]), int(s["limit_window"]), s["limit_mode"]
+    text = ("🚦 <b>قفل لیمیت</b>\n• در این بخش شما قادر هستید\nبرای کابران محدودیت ارسال پیام تعیین کنید!")
+    rows = [[btn(f"قفل لیمیت : {_yn(on)}", "mn:lm:toggle")]]
+    if on:
+        rows += [[btn(f"تعداد پیام : {fa(cnt)}", "mn:lm:info")],
+                 [btn("➕", "mn:lm:inc"), btn("➖", "mn:lm:dec")],
+                 [btn(f"⏳ بازه زمانی : {fa(fmt_seconds(win))}", "mn:lm:info")],
+                 [btn("➕ بازه", "mn:lm:w+"), btn("➖ بازه", "mn:lm:w-")]]
+        for k, label in LIMIT_MODES.items():
+            rows.append([btn(f"{label} ✓" if mode == k else label, f"mn:lm:mode:{k}")])
+        if mode == "tmute":
+            m = int(s.get("limit_tmute_min", 10))
+            rows.append([btn(f"⏱ مدت سکوت موقت : {fa(fmt_minutes(m))}", "mn:lm:info")])
+            rows.append([btn("➕ مدت", "mn:lm:t+"), btn("➖ مدت", "mn:lm:t-")])
+        text += f"\n\n📌 هر کاربر عادی بیشتر از {fa(cnt)} پیام در {fa(fmt_seconds(win))} نمی‌تواند بفرستد."
+    rows.append(BACK_ADV)
+    return text, InlineKeyboardMarkup(rows)
+
+
 # ── عضویت اجباری ──
 def page_force(chat_id):
     s = get_settings(chat_id)
@@ -1964,7 +2114,7 @@ async def on_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 PAGES = {"main": page_main, "locks": page_locks, "adv": page_adv, "wl": page_welcome, "al": page_autolock,
-         "wr": page_warn, "fj": page_force, "cl": page_clean}
+         "wr": page_warn, "lm": page_limit, "fj": page_force, "cl": page_clean}
 
 
 async def cmd_menu(c: Cmd):
@@ -2089,6 +2239,32 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             i = min(range(len(TMUTE_PRESETS)), key=lambda k: abs(TMUTE_PRESETS[k] - cur))
             i = min(len(TMUTE_PRESETS) - 1, i + 1) if sub == "t+" else max(0, i - 1)
             set_setting(chat_id, "warn_tmute_min", TMUTE_PRESETS[i])
+    elif act == "lm":
+        sub = args[0] if args else ""
+        cnt, win = int(s["limit_count"]), int(s["limit_window"])
+        if sub == "info":
+            return await q.answer("برای تغییر از دکمه‌های ➕ و ➖ استفاده کنید.")
+        if sub == "toggle":
+            set_setting(chat_id, "limit_enabled", not s["limit_enabled"])
+        elif sub == "inc":
+            if cnt >= 50:
+                return await q.answer("حداکثر ۵۰ پیام.", show_alert=True)
+            set_setting(chat_id, "limit_count", cnt + 1)
+        elif sub == "dec":
+            if cnt <= 1:
+                return await q.answer("حداقل ۱ پیام.", show_alert=True)
+            set_setting(chat_id, "limit_count", cnt - 1)
+        elif sub in ("w+", "w-"):
+            i = min(range(len(LIMIT_WINDOWS)), key=lambda k: abs(LIMIT_WINDOWS[k] - win))
+            i = min(len(LIMIT_WINDOWS) - 1, i + 1) if sub == "w+" else max(0, i - 1)
+            set_setting(chat_id, "limit_window", LIMIT_WINDOWS[i])
+        elif sub == "mode" and len(args) > 1 and args[1] in LIMIT_MODES:
+            set_setting(chat_id, "limit_mode", args[1])
+        elif sub in ("t+", "t-"):
+            cur = int(s.get("limit_tmute_min", 10))
+            i = min(range(len(TMUTE_PRESETS)), key=lambda k: abs(TMUTE_PRESETS[k] - cur))
+            i = min(len(TMUTE_PRESETS) - 1, i + 1) if sub == "t+" else max(0, i - 1)
+            set_setting(chat_id, "limit_tmute_min", TMUTE_PRESETS[i])
     elif act == "fj_toggle":
         set_setting(chat_id, "force_join", not s["force_join"])
         page = "fj"
@@ -2208,6 +2384,7 @@ COMMANDS = [
     (["لینک", "دریافت لینک", "لینک گروه", "لینک بده", "link"], cmd_link, False, True),
     (["لینک جدید", "تعویض لینک", "باطل کردن لینک"], cmd_new_link, True),
     (["منو", "پنل", "menu", "panel"], cmd_menu, True, True),
+    (["ربات", "bot", "robot"], cmd_robot, False, True),
     (["تاس", "تاس بنداز", "تاس بنداز ببینم", "dice"], cmd_dice, False, True),
 ]
 
@@ -2237,6 +2414,55 @@ def match_command(text: str):
 
 # ───────────────────────── هندلرها ─────────────────────────
 _flood = defaultdict(lambda: deque(maxlen=FLOOD_LIMIT + 1))
+
+
+_limit_log = defaultdict(deque)
+_limit_notice = {}
+
+
+async def enforce_limit(context, msg, s):
+    """قفل لیمیت: بیش از N پیام در بازه‌ی زمانی. True = پیام حذف/رسیدگی شد"""
+    key = (msg.chat.id, msg.from_user.id)
+    now, win, cnt = time.time(), int(s["limit_window"]), int(s["limit_count"])
+    q = _limit_log[key]
+    while q and now - q[0] > win:
+        q.popleft()
+    q.append(now)
+    if len(q) <= cnt:
+        return False
+    mode, u = s.get("limit_mode", "delete"), msg.from_user
+    who = mention(u.id, u.full_name)
+    try:
+        await msg.delete()
+    except TelegramError as e:
+        log.info("limit delete failed: %s", e)
+    text = None
+    if mode == "tmute":
+        m = int(s.get("limit_tmute_min", 10))
+        try:
+            await mute_user(context, msg.chat.id, u.id, m)
+            text = f"🚦 {who} به دلیل ارسال بیش از حد پیام {fa(fmt_minutes(m))} سکوت شد."
+        except TelegramError as e:
+            log.info("limit mute failed: %s", e)
+        q.clear()
+    elif mode == "kick":
+        try:
+            await context.bot.ban_chat_member(msg.chat.id, u.id)
+            db_exec("INSERT OR IGNORE INTO bans VALUES(?,?)", (msg.chat.id, u.id))
+            text = f"🚦 {who} به دلیل ارسال بیش از حد پیام اخراج شد."
+        except TelegramError as e:
+            log.info("limit kick failed: %s", e)
+        q.clear()
+    elif now - _limit_notice.get(key, 0) > 30:
+        _limit_notice[key] = now
+        text = f"🚦 {who} شما مجاز به ارسال {fa(cnt)} پیام در {fa(fmt_seconds(win))} هستید؛ لطفاً صبر کنید."
+    if text:
+        try:
+            n = await context.bot.send_message(msg.chat.id, text, parse_mode="HTML")
+            asyncio.get_event_loop().call_later(30, lambda: asyncio.ensure_future(_safe_delete(n)))
+        except TelegramError:
+            pass
+    return True
 
 
 _log_counter = 0
@@ -2319,7 +2545,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         found = match_command(text)
         if found:
             fn, admin_only, end = found
-            if not admin_only or admin:
+            public_locked = (not admin_only and not admin and fn not in (cmd_help, cmd_robot)
+                             and get_settings(msg.chat.id).get("lock_public_cmds"))
+            if (not admin_only or admin) and not public_locked:
                 args = text[end:].strip()
                 tokens = norm(args).split()
                 await fn(Cmd(update, context, msg, args, tokens))
@@ -2347,6 +2575,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 log.info("flood mute failed: %s", e)
             return
 
+    if s.get("limit_enabled") and uid and not edited and await enforce_limit(context, msg, s):
+        return
+
     raw = msg.text or msg.caption or ""
     content = norm(raw).lower()
 
@@ -2367,6 +2598,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("lock_audio", bool(msg.audio)),
         ("lock_video", bool(msg.video or msg.video_note)),
         ("lock_location", bool(msg.location or msg.venue)),
+        ("lock_file", bool(msg.document and not msg.animation)),
+        ("lock_tabchi", is_tabchi(msg, ents, content)),
     ]
     if any(hit and s.get(key) for key, hit in checks):
         try:
@@ -2405,6 +2638,9 @@ async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await msg.reply_html(f"🤖 ربات {html.escape(member.full_name)} حذف شد (افزودن ربات قفل است).")
                 except TelegramError:
                     pass
+            if s.get("lock_botadder") and not adder_is_admin and msg.from_user and not msg.from_user.is_bot:
+                await warn_user(context, msg.chat.id, msg.from_user.id, msg.from_user.full_name,
+                                "اضافه کردن ربات به گروه")
             continue
         if s["antiporn"] and ap.IMAGE_ENABLED and not adder_is_admin:
             if await ap.user_photo_is_porn(context.bot, member.id):
@@ -2444,6 +2680,7 @@ def main():
     app.add_handler(MessageHandler(
         groups & (filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER), on_service), group=1)
     app.add_handler(ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_panel_button, pattern=r"^tg:"))
     app.add_handler(CallbackQueryHandler(on_menu_button, pattern=r"^mn:"))
     app.add_error_handler(on_error)
