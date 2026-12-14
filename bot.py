@@ -17,6 +17,7 @@ import sqlite3
 import time
 
 import antiporn as ap
+import chat_data
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,7 @@ DEFAULT_SETTINGS = {
     "lock_public_cmds": True,
     "installed": False,
     "limit_enabled": False,
+    "chat_bot": False,
     "limit_count": 10,            # حداکثر پیام ...
     "limit_window": 60,           # ... در این چند ثانیه
     "limit_mode": "delete",       # delete | tmute | kick
@@ -159,6 +161,8 @@ CREATE TABLE IF NOT EXISTS chats   (chat_id INTEGER PRIMARY KEY, first_seen INTE
 CREATE TABLE IF NOT EXISTS user_stats (chat_id INTEGER, user_id INTEGER, msgs INTEGER DEFAULT 0, joined INTEGER, exact INTEGER DEFAULT 0, PRIMARY KEY(chat_id, user_id));
 CREATE TABLE IF NOT EXISTS whispers (id TEXT PRIMARY KEY, sender_id INTEGER, sender_name TEXT, target_id INTEGER,
                        target_username TEXT, text TEXT, created INTEGER, seen INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS day_users (chat_id INTEGER, day TEXT, user_id INTEGER, msgs INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day, user_id));
+CREATE TABLE IF NOT EXISTS day_kinds (chat_id INTEGER, day TEXT, kind TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(chat_id, day, kind));
 CREATE TABLE IF NOT EXISTS scores  (chat_id INTEGER, user_id INTEGER, points INTEGER, PRIMARY KEY(chat_id, user_id));
 """)
 db.commit()
@@ -1048,6 +1052,80 @@ def user_stats(chat_id, user_id):
     return row or (0, None, 0)
 
 
+def _msg_kinds(msg):
+    k = ["total"]
+    if msg.forward_origin:
+        k.append("forward")
+    if msg.video:
+        k.append("video")
+    if msg.video_note:
+        k.append("videonote")
+    if msg.audio:
+        k.append("audio")
+    if msg.voice:
+        k.append("voice")
+    if msg.photo:
+        k.append("photo")
+    if msg.animation:
+        k.append("gif")
+    if msg.sticker:
+        k.append("astick" if (msg.sticker.is_animated or msg.sticker.is_video) else "sticker")
+    return k
+
+
+def count_daily(msg):
+    """آمار امروز (به وقت تهران): تعداد پیام هر نفر و هر نوع پیام"""
+    if msg.new_chat_members or msg.left_chat_member or msg.pinned_message:
+        return
+    day = now_tehran().strftime("%Y-%m-%d")
+    cid = msg.chat.id
+    db.execute("INSERT INTO day_users VALUES(?,?,?,1) ON CONFLICT(chat_id,day,user_id) DO UPDATE SET msgs=msgs+1",
+               (cid, day, msg.from_user.id))
+    for kind in _msg_kinds(msg):
+        db.execute("INSERT INTO day_kinds VALUES(?,?,?,1) ON CONFLICT(chat_id,day,kind) DO UPDATE SET n=n+1",
+                   (cid, day, kind))
+    if random.random() < 0.01:        # گاهی آمار قدیمی‌تر از ۶۰ روز را پاک کن
+        old = (now_tehran() - timedelta(days=60)).strftime("%Y-%m-%d")
+        db.execute("DELETE FROM day_users WHERE day<?", (old,))
+        db.execute("DELETE FROM day_kinds WHERE day<?", (old,))
+
+
+WEEKDAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]   # Monday=0
+RANK_ICONS = [("🥇", "اول"), ("🥈", "دوم"), ("🥉", "سوم")]
+
+
+async def cmd_stats(c: Cmd):
+    n = now_tehran()
+    day = n.strftime("%Y-%m-%d")
+    top = db.execute("SELECT user_id, msgs FROM day_users WHERE chat_id=? AND day=? ORDER BY msgs DESC LIMIT 3",
+                     (c.chat_id, day)).fetchall()
+    kinds = dict(db.execute("SELECT kind, n FROM day_kinds WHERE chat_id=? AND day=?", (c.chat_id, day)).fetchall())
+    g = lambda k: kinds.get(k, 0)
+    lines = ["✅ <b>فعالیت های امروز :</b>", "",
+             f"▪️ {WEEKDAYS[n.weekday()]} {fa_date(n.timestamp())}",
+             f"▪️ ساعت : {fa(n.strftime('%H:%M:%S'))}", "",
+             "✅ <b>فعال ترین اعضای گروه:</b>", ""]
+    for i, (icon, word) in enumerate(RANK_ICONS):
+        if i < len(top):
+            uid, cnt = top[i]
+            nm = user_name(uid) or "--"
+            who = mention(uid, nm) if nm != "--" else "--"
+            lines += [f"{icon} نفر {word} : {who}", f" \u200f┘─ ( {cnt} پیام  )", ""]
+        elif i < 2:
+            lines += [f"{icon} نفر {word} : --", " \u200f┘─ ( 0 پیام  )", ""]
+    lines += [f"▪️ کل پیام ها : {g('total')}",
+              f"▪️ پیام فورواردی : {g('forward')}",
+              f"▪️ فیلم : {g('video')}",
+              f"▪️ فیلم سلفی : {g('videonote')}",
+              f"▪️ آهنگ : {g('audio')}",
+              f"▪️ ویس : {g('voice')}",
+              f"▪️ عکس : {g('photo')}",
+              f"▪️ گیف : {g('gif')}",
+              f"▪️ استیکر : {g('sticker')}",
+              f"▪️ استیکر متحرک : {g('astick')}"]
+    await c.reply("\n".join(lines))
+
+
 async def cmd_id(c: Cmd):
     reply = real_reply(c.msg)
     username = None
@@ -1361,8 +1439,11 @@ async def punish(context, msg, why: str, icon: str = "🚫"):
         pass
 
 
-async def punish_porn(context, msg, media: bool):
-    await punish(context, msg, "محتوای مستهجن" if media else "کلمات نامناسب", icon="🔞")
+async def punish_porn(context, msg, media: bool, detail=None):
+    why = "محتوای مستهجن" if media else "کلمات نامناسب"
+    if media and detail:        # برای تنظیم دقیق‌تر: برچسب و امتیاز مدل را هم نشان می‌دهیم
+        why += " (" + "، ".join(f"{c} {sc}" for c, sc in detail[:3]) + ")"
+    await punish(context, msg, why, icon="🔞")
 
 
 async def cmd_antiporn(c: Cmd):
@@ -1904,6 +1985,7 @@ def page_adv(chat_id=0):
                 [btn("💬 خوش آمد", "mn:wl"), btn("🔒 قفل خودکار", "mn:al")],
                 [btn("⚠️ تنظیم اخطار", "mn:wr"), btn("📮 عضویت اجباری", "mn:fj")],
                 [btn("🧹 پاکسازی خودکار", "mn:cl"), btn("🚦 قفل لیمیت", "mn:lm")],
+                [btn("💭 چت ربات", "mn:ct")],
                 [btn("🔙 بازگشت", "mn:main")]]))
 
 
@@ -2139,6 +2221,14 @@ def page_warn(chat_id):
     return text, InlineKeyboardMarkup(rows)
 
 
+# ── چت ربات ──
+def page_chat(chat_id):
+    s = get_settings(chat_id)
+    text = ("💭 <b>چت ربات</b>\n• اگر روشن باشد، ربات به سلام و احوال‌پرسی کاربران "
+            "(مثل «سلام»، «خوبی»، «ممنون») جواب می‌دهد.")
+    return text, InlineKeyboardMarkup([[btn(f"چت ربات : {_yn(s['chat_bot'])}", "mn:ct_toggle")], BACK_ADV])
+
+
 # ── قفل لیمیت ──
 def page_limit(chat_id):
     s = get_settings(chat_id)
@@ -2248,7 +2338,7 @@ async def on_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 PAGES = {"main": page_main, "locks": page_locks, "adv": page_adv, "wl": page_welcome, "al": page_autolock,
-         "wr": page_warn, "lm": page_limit, "fj": page_force, "cl": page_clean}
+         "wr": page_warn, "lm": page_limit, "ct": page_chat, "fj": page_force, "cl": page_clean}
 
 
 async def cmd_menu(c: Cmd):
@@ -2399,6 +2489,9 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             i = min(range(len(TMUTE_PRESETS)), key=lambda k: abs(TMUTE_PRESETS[k] - cur))
             i = min(len(TMUTE_PRESETS) - 1, i + 1) if sub == "t+" else max(0, i - 1)
             set_setting(chat_id, "limit_tmute_min", TMUTE_PRESETS[i])
+    elif act == "ct_toggle":
+        set_setting(chat_id, "chat_bot", not s["chat_bot"])
+        page = "ct"
     elif act == "fj_toggle":
         set_setting(chat_id, "force_join", not s["force_join"])
         page = "fj"
@@ -2503,6 +2596,7 @@ COMMANDS = [
     (["ضد اسپم"], cmd_antiflood, True),
     (["تنظیمات"], cmd_settings, True),
     (["اطلاعات", "info"], cmd_info, True),
+    (["آمار", "آمار امروز", "آمار گروه", "stats"], cmd_stats, True, True),
     (["آیدی", "ایدی", "id"], cmd_id, False),
     (["راهنما", "help"], cmd_help, False),
     (["ارتقا ادمین", "ارتقاء ادمین", "افزودن ادمین", "ادمین کن", "promote"], cmd_promote, True),
@@ -2551,6 +2645,7 @@ def match_command(text: str):
 _flood = defaultdict(lambda: deque(maxlen=FLOOD_LIMIT + 1))
 
 
+_chat_last = {}
 _limit_log = defaultdict(deque)
 _limit_notice = {}
 
@@ -2627,6 +2722,7 @@ async def track_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
                        "ON CONFLICT(chat_id,user_id) DO UPDATE SET msgs=msgs+1, "
                        "joined=COALESCE(joined, excluded.joined)",
                        (msg.chat.id, msg.from_user.id, int(time.time())))
+        count_daily(msg)
         for u in msg.new_chat_members or []:
             db.execute("INSERT INTO user_stats(chat_id,user_id,msgs,joined,exact) VALUES(?,?,0,?,1) "
                        "ON CONFLICT(chat_id,user_id) DO UPDATE SET joined=excluded.joined, exact=1",
@@ -2688,6 +2784,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await fn(Cmd(update, context, msg, args, tokens))
                 return
             # کاربر عادی دستور مدیریتی زد: نادیده گرفته می‌شود و پیامش مثل بقیه بررسی می‌شود
+
+    if text and not edited and not msg.via_bot and get_settings(msg.chat.id).get("chat_bot"):
+        r = chat_data.chat_reply(text)
+        now_t = time.time()
+        if r and now_t - _chat_last.get(msg.chat.id, 0) > 3:      # جلوی پرحرفی در گروه
+            _chat_last[msg.chat.id] = now_t
+            try:
+                await msg.reply_text(r)
+            except TelegramError as e:
+                log.info("chat reply failed: %s", e)
 
     if admin:
         return
@@ -2761,8 +2867,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if s["antiporn"]:
         if ap.text_is_porn(raw):
             return await punish_porn(context, msg, media=False)
-        if await ap.media_is_porn(context.bot, msg):
-            return await punish_porn(context, msg, media=True)
+        porn_hits = await ap.media_is_porn(context.bot, msg)
+        if porn_hits:
+            log.info("antiporn hit chat=%s user=%s: %s", msg.chat.id, uid, porn_hits)
+            return await punish_porn(context, msg, media=True, detail=porn_hits)
 
 
 async def on_new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
