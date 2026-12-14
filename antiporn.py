@@ -32,13 +32,23 @@ except Exception as e:  # نصب نیست یا مشکل دارد
 FFMPEG = shutil.which("ffmpeg")
 
 # حداقل اطمینان مدل برای هر برچسب. عدد کمتر = سخت‌گیرتر (و خطای بیشتر)
-PORN_THRESHOLDS = {
-    "FEMALE_GENITALIA_EXPOSED": 0.25,
-    "MALE_GENITALIA_EXPOSED": 0.25,
-    "ANUS_EXPOSED": 0.28,
-    "FEMALE_BREAST_EXPOSED": 0.35,
-    "BUTTOCKS_EXPOSED": 0.45,
+PORN_THRESHOLDS = {                 # روی تصویر کامل
+    "FEMALE_GENITALIA_EXPOSED": 0.35,
+    "MALE_GENITALIA_EXPOSED": 0.35,
+    "ANUS_EXPOSED": 0.35,
+    "FEMALE_BREAST_EXPOSED": 0.45,
+    "BUTTOCKS_EXPOSED": 0.55,
 }
+TILE_THRESHOLDS = {                 # روی برش‌ها (بزرگ‌نمایی پوست خطای کاذب می‌دهد؛ پس سخت‌گیرتر)
+    "FEMALE_GENITALIA_EXPOSED": 0.50,
+    "MALE_GENITALIA_EXPOSED": 0.50,
+    "ANUS_EXPOSED": 0.50,
+    "FEMALE_BREAST_EXPOSED": 0.55,
+    "BUTTOCKS_EXPOSED": 0.65,
+}
+FACE_CLASSES = ("FACE_FEMALE", "FACE_MALE")
+FACE_BIG_RATIO = 0.08               # چهره‌ی درشت (نمای نزدیک صورت/چشم/پوست) ← فقط تشخیص قوی قبول است
+WEAK_BELOW = 0.65
 
 # امتیاز «تحریک‌آمیز بودن»: وقتی هیچ عضو صریحی با اطمینان بالا پیدا نشد، چند نشانه‌ی ضعیف با هم جمع می‌شوند
 # (مثلاً بالاتنه‌ی برهنه‌ی مرد + سینه‌ی پوشیده + شکم/زیربغل برهنه در یک عکس صمیمی).
@@ -48,7 +58,7 @@ SUSPECT_WEIGHTS = {
     "FEMALE_GENITALIA_COVERED": 0.35, "FEMALE_BREAST_COVERED": 0.2, "BUTTOCKS_COVERED": 0.15,
     "MALE_BREAST_EXPOSED": 0.3, "BELLY_EXPOSED": 0.15, "ARMPITS_EXPOSED": 0.1,
 }
-SUSPECT_MIN_SCORE = 0.45        # بالاتر = ملایم‌تر (خطای کمتر)؛ پایین‌تر = سخت‌گیرتر
+SUSPECT_MIN_SCORE = 0.5         # بالاتر = ملایم‌تر (خطای کمتر)؛ پایین‌تر = سخت‌گیرتر
 SUSPECT_MIN_CLASSES = 3         # حداقل چند نوع نشانه‌ی مختلف لازم است
 SUSPECT_MIN_CONF = 0.30         # نشانه‌های ضعیف با اطمینان کمتر از این حساب نمی‌شوند
 MAX_TILES = 7
@@ -170,11 +180,27 @@ def _merge(best, dets):
             best[cls] = score
 
 
-def _decide(best):
-    """از بهترین امتیاز هر برچسب، نتیجه‌ی نهایی را می‌سازد: لیست [(برچسب, امتیاز)]"""
-    hits = [(c, round(v, 2)) for c, v in best.items() if v >= PORN_THRESHOLDS.get(c, 2)]
-    if hits:
-        return hits
+def _big_face(dets, img_area):
+    for r in dets or []:
+        if r.get("class") in FACE_CLASSES and float(r.get("score", 0)) >= 0.4:
+            box = r.get("box") or [0, 0, 0, 0]
+            if img_area and box[2] * box[3] / img_area >= FACE_BIG_RATIO:
+                return True
+    return False
+
+
+def _explicit(best, thresholds, face_big):
+    hits = []
+    for c, v in best.items():
+        if v >= thresholds.get(c, 2) and not (face_big and v < WEAK_BELOW):
+            hits.append((c, round(v, 2)))
+    return hits
+
+
+def _suggestive(best, face_big):
+    """چند نشانه‌ی ضعیف با هم (فقط روی تصویر کامل؛ نه روی برش‌ها و نه وقتی نمای نزدیک صورت است)"""
+    if face_big:
+        return []
     seen = {c: v for c, v in best.items() if c in SUSPECT_WEIGHTS and v >= SUSPECT_MIN_CONF}
     total = sum(SUSPECT_WEIGHTS[c] * v for c, v in seen.items())
     covered = any(c.endswith("_COVERED") for c in seen)       # فقط بالاتنه‌ی برهنه‌ی یک مرد (ساحل/باشگاه) مشکوک نیست
@@ -184,29 +210,37 @@ def _decide(best):
 
 
 def _scan_image_sync(path):
+    full = _detector.detect(path) or []
     best = {}
-    _merge(best, _detector.detect(path))
-    hits = _decide(best)
-    if hits:
-        return hits                                         # سریع: همین اول مشخص شد
+    _merge(best, full)
+    img = None
     try:
         import cv2
         img = cv2.imread(path)
-        if img is None:
-            return hits
-        tmp = path + "_t.jpg"
+    except Exception:
+        pass
+    area = img.shape[0] * img.shape[1] if img is not None else 0
+    face_big = _big_face(full, area)
+    hits = _explicit(best, PORN_THRESHOLDS, face_big) or _suggestive(best, face_big)
+    if hits or img is None or face_big:
+        return hits                          # نمای نزدیک صورت: برش‌زدن فقط خطای کاذب می‌سازد
+    tbest = {}
+    tmp = path + "_t.jpg"
+    try:
+        import cv2
         for name, tile in _tiles(img)[1:]:
             if min(tile.shape[:2]) < 64:
                 continue
             cv2.imwrite(tmp, tile)
-            _merge(best, _detector.detect(tmp))
-            hits = _decide(best)
+            _merge(tbest, _detector.detect(tmp))
+            hits = _explicit(tbest, TILE_THRESHOLDS, False)
             if hits:
                 break
-        if os.path.exists(tmp):
-            os.remove(tmp)
     except Exception as e:
         log.info("tile scan failed: %s", e)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return hits
 
 
