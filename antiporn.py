@@ -33,12 +33,15 @@ FFMPEG = shutil.which("ffmpeg")
 
 # حداقل اطمینان مدل برای هر برچسب. عدد کمتر = سخت‌گیرتر (و خطای بیشتر)
 PORN_THRESHOLDS = {                 # روی تصویر کامل
-    "FEMALE_GENITALIA_EXPOSED": 0.35,
-    "MALE_GENITALIA_EXPOSED": 0.35,
-    "ANUS_EXPOSED": 0.35,
-    "FEMALE_BREAST_EXPOSED": 0.45,
-    "BUTTOCKS_EXPOSED": 0.55,
+    "FEMALE_GENITALIA_EXPOSED": 0.40,
+    "MALE_GENITALIA_EXPOSED": 0.40,
+    "ANUS_EXPOSED": 0.40,
+    "FEMALE_BREAST_EXPOSED": 0.50,
+    "BUTTOCKS_EXPOSED": 0.60,
 }
+GRAY_MIN = 0.75                     # عکس سیاه‌وسفید: تشخیص رنگ پوست بی‌اعتبار است؛ فقط تشخیص خیلی قوی
+HUGE_BOX_RATIO = 0.35               # باکسی که بیش از این درصد عکس را بگیرد (نمای نزدیک پوست/چشم) مشکوک است
+HUGE_BOX_MIN = 0.85                 # ... و فقط با اطمینان خیلی بالا قبول می‌شود
 TILE_THRESHOLDS = {                 # روی برش‌ها (بزرگ‌نمایی پوست خطای کاذب می‌دهد؛ پس سخت‌گیرتر)
     "FEMALE_GENITALIA_EXPOSED": 0.50,
     "MALE_GENITALIA_EXPOSED": 0.50,
@@ -189,12 +192,37 @@ def _big_face(dets, img_area):
     return False
 
 
-def _explicit(best, thresholds, face_big):
+def _explicit(best, thresholds, face_big, gray=False, huge=()):
     hits = []
     for c, v in best.items():
-        if v >= thresholds.get(c, 2) and not (face_big and v < WEAK_BELOW):
-            hits.append((c, round(v, 2)))
+        if v < thresholds.get(c, 2):
+            continue
+        if face_big and v < WEAK_BELOW:
+            continue
+        if gray and v < GRAY_MIN:
+            continue
+        if c in huge and v < HUGE_BOX_MIN:
+            continue
+        hits.append((c, round(v, 2)))
     return hits
+
+
+def _huge_classes(dets, img_area):
+    out = set()
+    for r in dets or []:
+        box = r.get("box") or [0, 0, 0, 0]
+        if img_area and box[2] * box[3] / img_area >= HUGE_BOX_RATIO:
+            out.add(r.get("class"))
+    return out
+
+
+def _is_gray(img):
+    try:
+        import numpy as np
+        b, g, r = [img[:, :, i].astype("int16") for i in range(3)]
+        return float(np.mean(np.abs(r - g) + np.abs(g - b))) < 8
+    except Exception:
+        return False
 
 
 def _suggestive(best, face_big):
@@ -221,7 +249,12 @@ def _scan_image_sync(path):
         pass
     area = img.shape[0] * img.shape[1] if img is not None else 0
     face_big = _big_face(full, area)
-    hits = _explicit(best, PORN_THRESHOLDS, face_big) or _suggestive(best, face_big)
+    gray = img is not None and _is_gray(img)
+    huge = _huge_classes(full, area)
+    if gray:
+        log.info("grayscale image: stricter thresholds")
+    hits = _explicit(best, PORN_THRESHOLDS, face_big, gray, huge) or (_suggestive(best, face_big) if not gray else [])
+    log.info("nudenet: %s", {k: round(v, 2) for k, v in best.items() if k in SUSPECT_WEIGHTS or k in FACE_CLASSES})
     if hits or img is None or face_big:
         return hits                          # نمای نزدیک صورت: برش‌زدن فقط خطای کاذب می‌سازد
     tbest = {}
@@ -233,7 +266,7 @@ def _scan_image_sync(path):
                 continue
             cv2.imwrite(tmp, tile)
             _merge(tbest, _detector.detect(tmp))
-            hits = _explicit(tbest, TILE_THRESHOLDS, False)
+            hits = _explicit(tbest, TILE_THRESHOLDS, False, gray)
             if hits:
                 break
     except Exception as e:
